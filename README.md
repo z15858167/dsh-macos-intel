@@ -18,8 +18,18 @@
 
 - 文件名：`deepseek-harness-<version>-mac-x64-unsigned.dmg`（约 290MB）
 - 架构：`x86_64`，Intel 原生运行，Apple Silicon 走 Rosetta 2
+- 最低系统：由随包的 Electron 决定（当前上游 Electron 44 → `13.0`），Release 正文会写明实测值
 - 签名：ad-hoc 临时签名，**未使用 Apple Developer ID，未公证**
 - 每个 Release 附 `.sha256`，正文里有架构、版本、哈希
+
+## macOS 13 门槛
+
+产物的最低系统版本由上游打包进去的 Electron 决定，**跟 runner 用的是 macOS 26 还是 15 无关**。本仓库在构建最后一步读取产物 plist 里的 `LSMinimumSystemVersion`：
+
+- 等于或低于 `13.0` → 正常发布
+- 高于 `13.0` → **构建失败，不发布**，日志里写明"上游的 Electron 已不再支持 macOS 13"
+
+这样你不会下到一个自己机器打不开的包。哪天上游抬高了 Electron 要求，你会收到失败邮件，也能在 Actions 日志里看到具体版本号。换机器（macOS 14+）后只需改 workflow 顶部的 `DSH_MAX_MIN_SYSTEM`。
 
 ## 安装
 

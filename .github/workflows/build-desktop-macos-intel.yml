@@ -130,6 +130,9 @@ jobs:
         shell: bash
     env:
       TARGET_DIR: apps/desktop/.desktop-build/targets/mac-x64
+      # 本机能跑的最高系统版本门槛。产物要求高于它时构建失败，不会发出跑不了的包。
+      # 哪天换了台 macOS 14+ 的机器，把这个值改掉即可。
+      DSH_MAX_MIN_SYSTEM: '13.0'
     steps:
       - name: Report the build host
         run: |
@@ -240,7 +243,19 @@ jobs:
             *) echo "::error::expected an x86_64 build, got $architectures"; exit 1 ;;
           esac
           file "$binary"
-          echo "LSMinimumSystemVersion: $(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$app/Contents/Info.plist")"
+          min_system="$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$app/Contents/Info.plist")"
+          echo "LSMinimumSystemVersion: $min_system (limit $DSH_MAX_MIN_SYSTEM)"
+          # 产物的最低系统要求由随包的 Electron 决定，不是由 runner 的 macOS 版本决定。
+          # 上游一旦把 Electron 抬到需要 macOS 14+，这里就会失败并说明原因。
+          awk -v actual="$min_system" -v limit="$DSH_MAX_MIN_SYSTEM" 'BEGIN {
+            split(actual, a, "."); split(limit, b, ".");
+            if (a[1] + 0 > b[1] + 0) exit 1;
+            if (a[1] + 0 == b[1] + 0 && a[2] + 0 > b[2] + 0) exit 1;
+            exit 0;
+          }' || {
+            echo "::error::这个包要求 macOS $min_system，高于本任务的上限 $DSH_MAX_MIN_SYSTEM：上游的 Electron 已不再支持 macOS 13。"
+            exit 1
+          }
           codesign --verify --deep --verbose=2 "$app"
           dmg="$(find "$TARGET_DIR/unsigned-artifacts" -maxdepth 1 -name '*.dmg' -print -quit)"
           test -n "$dmg"
@@ -254,6 +269,7 @@ jobs:
             echo "dmg=$dmg"
             echo "name=$name"
             echo "architectures=$architectures"
+            echo "min_system=$min_system"
             echo "sha256=$(shasum -a 256 "$dmg" | awk '{print $1}')"
           } >> "$GITHUB_OUTPUT"
           echo "built $name"
@@ -296,6 +312,7 @@ jobs:
             printf '| 版本 | `%s` |\n' "$VERSION"
             printf '| 产物 | `%s` |\n' "$name"
             printf '| 架构 | `%s` |\n' '${{ steps.verify.outputs.architectures }}'
+            printf '| 最低系统 | `%s` |\n' '${{ steps.verify.outputs.min_system }}'
             printf '| SHA-256 | `%s` |\n' '${{ steps.verify.outputs.sha256 }}'
             printf '%s\n\n' '| 签名 | ad-hoc 临时签名，**未公证** |'
             printf '%s\n\n' '下载来的包会被 Gatekeeper 拦截，安装后清除隔离标记：'
@@ -329,6 +346,7 @@ jobs:
             echo "| Version | \`${{ needs.check.outputs.version }}\` |"
             echo "| Artifact | \`${{ steps.verify.outputs.name }}\` |"
             echo "| Architectures | \`${{ steps.verify.outputs.architectures }}\` |"
+            echo "| Minimum macOS | \`${{ steps.verify.outputs.min_system }}\` |"
             echo "| SHA-256 | \`${{ steps.verify.outputs.sha256 }}\` |"
             echo "| Signing | ad-hoc signed, not notarized |"
             echo "| Free disk at the end | $((available_kb / 1024 / 1024)) GiB |"
