@@ -1,0 +1,335 @@
+name: Build Desktop · macOS Intel (x64)
+
+# 把上游 deepseek-ai/deepseek-harness 的最新 Release 编译成 macOS Intel 桌面安装包。
+# 本仓库只存这个 workflow；源码在运行时从上游拉取，不做镜像、不改动。
+#
+# 每晚 22:00（UTC+8）检查一次上游最近的一个 dsh-v* Release：
+#   - 本仓库已有同名 Release（desktop-macos-x64-<version>）→ 跳过，不占 macOS runner
+#   - 没有 → 检出该 tag 编译，成功后发布同名 Release
+# Release tag 本身就是"已构建"的记录：删掉某个 Release 就等于要求重建那个版本。
+# 每月 1 日额外跑一次空提交，避免 GitHub 因 60 天无提交自动停用定时任务。
+
+on:
+  schedule:
+    - cron: '0 14 * * *' # 每天 22:00 Asia/Shanghai
+    - cron: '0 3 1 * *' # 每月 1 日 11:00 Asia/Shanghai，keepalive
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '上游 release tag（如 dsh-v0.3.0-rc.2）。留空取最新 release'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: deepseek-ai/deepseek-harness
+  # Release tag 前缀兼"已构建"记录的键名；改名会让所有历史版本看起来都没构建过。
+  PREFIX: desktop-macos-x64
+  DSH_TELEMETRY_DISABLED: '1'
+
+concurrency:
+  group: build-desktop-macos-intel
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    name: Keepalive
+    if: github.event.schedule == '0 3 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 1
+      - name: Commit an empty change so the schedule stays enabled
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit --allow-empty -m "keepalive: $(date -u +%F)"
+          git push
+
+  check:
+    name: Has upstream published a new release?
+    if: github.event_name != 'schedule' || github.event.schedule != '0 3 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.gate.outputs.build }}
+      upstream_tag: ${{ steps.gate.outputs.upstream_tag }}
+      version: ${{ steps.gate.outputs.version }}
+      release_tag: ${{ steps.gate.outputs.release_tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REQUESTED: ${{ inputs.release_tag }}
+    steps:
+      - name: Compare the newest upstream release with this repository
+        id: gate
+        run: |
+          set -euo pipefail
+
+          if [ -n "${REQUESTED// /}" ]; then
+            tag="$REQUESTED"
+            source="requested"
+          else
+            # 只取最新的一个 dsh-v* Release；草稿排除，rc/alpha 不过滤。
+            tag="$(gh release list --repo "$UPSTREAM" --exclude-drafts --limit 50 --json tagName \
+              --jq '[.[] | select(.tagName | startswith("dsh-v"))][0].tagName')"
+            source="newest upstream release"
+          fi
+          test -n "$tag" && test "$tag" != "null" || { echo "::error::no dsh-v* release found upstream"; exit 1; }
+
+          gh release view "$tag" --repo "$UPSTREAM" >/dev/null
+          version="${tag#dsh-v}"
+          release_tag="$PREFIX-$version"
+
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false
+            note="\`$release_tag\` already exists"
+          else
+            build=true
+            note="\`$release_tag\` does not exist yet"
+          fi
+
+          {
+            echo "upstream_tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+            echo "build=$build" >> "$GITHUB_OUTPUT"
+          }
+
+          {
+            echo "## Upstream release check"
+            echo
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| Upstream release | \`$UPSTREAM@$tag\` ($source) |"
+            echo "| Desktop version | \`$version\` |"
+            echo "| This repository | \`$release_tag\` |"
+            echo "| Decision | **$([ "$build" = true ] && echo build || echo skip)** — $note |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$build" = true ]; then
+            echo "::notice::building $tag ($note)"
+          else
+            echo "::notice::skipping the build ($note)"
+          fi
+
+  build:
+    name: macOS Intel (x64) unsigned DMG
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET_DIR: apps/desktop/.desktop-build/targets/mac-x64
+    steps:
+      - name: Report the build host
+        run: |
+          set -euo pipefail
+          sw_vers
+          echo "architecture: $(uname -m)"
+          echo "developer dir: $(xcode-select -p)"
+          df -h /
+
+      - name: Reclaim disk space
+        run: |
+          set -euo pipefail
+          for path in \
+            /Users/runner/Library/Android \
+            /Users/runner/Library/Developer/CoreSimulator \
+            /Users/runner/Library/Caches/Homebrew \
+            /Users/runner/Library/Caches/pip \
+            /Users/runner/.gradle \
+            /Users/runner/.cargo/registry \
+            /usr/local/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc ; do
+            if [ -e "$path" ]; then
+              echo "removing $path"
+              sudo rm -rf "$path"
+            fi
+          done
+          df -h /
+
+      - name: Reclaim Xcode when the disk is still tight
+        run: |
+          set -euo pipefail
+          available_kb="$(df -k / | awk 'NR == 2 { print $4 }')"
+          echo "available before: $((available_kb / 1024 / 1024)) GiB"
+          if [ "$available_kb" -ge $((30 * 1024 * 1024)) ]; then
+            echo "keeping Xcode"
+            exit 0
+          fi
+          clt=/Library/Developer/CommandLineTools
+          if [ ! -x "$clt/usr/bin/clang" ]; then
+            echo "Command Line Tools are missing; keeping Xcode and continuing with reduced disk headroom"
+            exit 0
+          fi
+          for bundle in /Applications/Xcode*.app; do
+            if [ -d "$bundle" ]; then
+              echo "removing $bundle"
+              sudo rm -rf "$bundle"
+            fi
+          done
+          sudo xcode-select --switch "$clt"
+          echo "developer dir: $(xcode-select -p)"
+          cc --version
+          df -h /
+
+      - name: Check out the upstream release tag
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.upstream_tag }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm the checkout is that release
+        run: |
+          set -euo pipefail
+          # tag 不可变，这里只防"tag 与代码内版本号不一致"的静默发错版本。
+          declared="$(node -p "require('./source/apps/desktop/package.json').version")"
+          test "$declared" = "${{ needs.check.outputs.version }}" || {
+            echo "::error::checked out ${{ needs.check.outputs.upstream_tag }} declares $declared, expected ${{ needs.check.outputs.version }}"
+            exit 1
+          }
+          echo "building ${{ needs.check.outputs.upstream_tag }} (version $declared)"
+
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          package_json_file: source/package.json
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: source/pnpm-lock.yaml
+
+      - name: Install locked dependencies
+        working-directory: source
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate the packaging configuration and toolchain
+        working-directory: source
+        run: pnpm run package:desktop:mac:x64:unsigned --check
+
+      - name: Build the unsigned macOS x64 DMG
+        working-directory: source
+        run: pnpm run package:desktop:mac:x64:unsigned
+
+      - name: Verify the built application
+        id: verify
+        working-directory: source
+        run: |
+          set -euo pipefail
+          app="$TARGET_DIR/unsigned-artifacts/mac/DeepSeek Harness.app"
+          binary="$app/Contents/MacOS/DeepSeek Harness"
+          test -f "$binary"
+          architectures="$(lipo -archs "$binary")"
+          case "$architectures" in
+            *x86_64*) ;;
+            *) echo "::error::expected an x86_64 build, got $architectures"; exit 1 ;;
+          esac
+          file "$binary"
+          echo "LSMinimumSystemVersion: $(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$app/Contents/Info.plist")"
+          codesign --verify --deep --verbose=2 "$app"
+          dmg="$(find "$TARGET_DIR/unsigned-artifacts" -maxdepth 1 -name '*.dmg' -print -quit)"
+          test -n "$dmg"
+          name="$(basename "$dmg")"
+          # 产物名里的版本号由 electron-builder 写死，必须等于 release 版本。
+          case "$name" in
+            *"${{ needs.check.outputs.version }}"*) ;;
+            *) echo "::error::$name does not carry version ${{ needs.check.outputs.version }}"; exit 1 ;;
+          esac
+          {
+            echo "dmg=$dmg"
+            echo "name=$name"
+            echo "architectures=$architectures"
+            echo "sha256=$(shasum -a 256 "$dmg" | awk '{print $1}')"
+          } >> "$GITHUB_OUTPUT"
+          echo "built $name"
+
+      - name: Upload the DMG
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: ${{ steps.verify.outputs.name }}
+          path: source/${{ steps.verify.outputs.dmg }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload the packaging diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: packaging-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: source/apps/desktop/.desktop-build/packaging-runs/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish the release that records this build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          dmg="source/${{ steps.verify.outputs.dmg }}"
+          name="$(basename "$dmg")"
+          shasum -a 256 "$dmg" > "/tmp/$name.sha256"
+          cat "/tmp/$name.sha256"
+
+          {
+            printf '%s\n\n' 'DeepSeek Harness Desktop，macOS Intel (x64) 非官方构建。'
+            printf '%s\n\n' '| | |'
+            printf '%s\n' '| --- | --- |'
+            printf '| 上游版本 | `%s@%s` |\n' "$UPSTREAM" "$UPSTREAM_TAG"
+            printf '| 版本 | `%s` |\n' "$VERSION"
+            printf '| 产物 | `%s` |\n' "$name"
+            printf '| 架构 | `%s` |\n' '${{ steps.verify.outputs.architectures }}'
+            printf '| SHA-256 | `%s` |\n' '${{ steps.verify.outputs.sha256 }}'
+            printf '%s\n\n' '| 签名 | ad-hoc 临时签名，**未公证** |'
+            printf '%s\n\n' '下载来的包会被 Gatekeeper 拦截，安装后清除隔离标记：'
+            printf '```sh\n%s\n```\n\n' 'xattr -dr com.apple.quarantine "/Applications/DeepSeek Harness.app"'
+            printf '%s\n\n' 'Release tag 记录了这个包来自哪个上游版本；删掉该 Release 即表示要求重建该版本。'
+            printf '%s\n\n' '产物为 x64：Intel 原生运行，Apple Silicon 走 Rosetta 2。'
+            printf '%s\n' '上游为 MIT 许可。本仓库不提供官方支持，仅供个人在 Intel macOS 上使用最新上游代码。'
+          } > /tmp/release-notes.md
+          cat /tmp/release-notes.md
+
+          # 上游只发预发布版本，这里不能占用仓库的 Latest 位。
+          gh release create "$TAG" "$dmg" "/tmp/$name.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "DeepSeek Harness Desktop · macOS x64 · $VERSION" \
+            --notes-file /tmp/release-notes.md \
+            --prerelease
+
+      - name: Summarize the run
+        if: always()
+        run: |
+          available_kb="$(df -k / | awk 'NR == 2 { print $4 }')"
+          {
+            echo "## macOS Intel (x64) desktop build"
+            echo
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| Trigger | \`${{ github.event_name }}\` |"
+            echo "| Runner | \`macos-26-intel\` |"
+            echo "| Upstream release | \`$UPSTREAM@${{ needs.check.outputs.upstream_tag }}\` |"
+            echo "| Version | \`${{ needs.check.outputs.version }}\` |"
+            echo "| Artifact | \`${{ steps.verify.outputs.name }}\` |"
+            echo "| Architectures | \`${{ steps.verify.outputs.architectures }}\` |"
+            echo "| SHA-256 | \`${{ steps.verify.outputs.sha256 }}\` |"
+            echo "| Signing | ad-hoc signed, not notarized |"
+            echo "| Free disk at the end | $((available_kb / 1024 / 1024)) GiB |"
+          } >> "$GITHUB_STEP_SUMMARY"
