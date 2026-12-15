@@ -324,12 +324,27 @@ jobs:
           cat /tmp/release-notes.md
 
           # 上游只发预发布版本，这里不能占用仓库的 Latest 位。
-          gh release create "$TAG" "$dmg" "/tmp/$name.sha256" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "DeepSeek Harness Desktop · macOS x64 · $VERSION" \
-            --notes-file /tmp/release-notes.md \
-            --prerelease
+          # GitHub 偶发返回 403 Resource not accessible by integration，最多重试 3 次，
+          # 避免为了 30 分钟的构建产物重跑整条流水线。
+          for attempt in 1 2 3; do
+            if gh release create "$TAG" "$dmg" "/tmp/$name.sha256" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "DeepSeek Harness Desktop · macOS x64 · $VERSION" \
+              --notes-file /tmp/release-notes.md \
+              --prerelease; then
+              echo "published $TAG"
+              exit 0
+            fi
+            echo "::warning::release creation attempt $attempt failed"
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && {
+              echo "::error::release $TAG already exists but this attempt failed; check its assets by hand"
+              exit 1
+            }
+            sleep 30
+          done
+          echo "::error::could not publish $TAG after 3 attempts"
+          exit 1
 
       - name: Summarize the run
         if: always()
