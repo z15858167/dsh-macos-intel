@@ -1,0 +1,23 @@
+name: debug-token
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Show token permissions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -x
+          gh api repos/${{ github.repository }} --jq '.permissions'
+          gh api -X POST repos/${{ github.repository }}/releases \
+            -f tag_name=debug-probe-${{ github.run_id }} \
+            -f name=debug-probe \
+            -F prerelease=true \
+            --jq '"ok id=\(.id)"' || true
