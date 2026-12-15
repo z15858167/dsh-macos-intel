@@ -253,7 +253,7 @@ jobs:
             if (a[1] + 0 == b[1] + 0 && a[2] + 0 > b[2] + 0) exit 1;
             exit 0;
           }' || {
-            echo "::error::这个包要求 macOS $min_system，高于本任务的上限 $DSH_MAX_MIN_SYSTEM：上游的 Electron 已不再支持 macOS 13。"
+            echo "::error::这个包要求「至少 macOS $min_system」，而本机是 $DSH_MAX_MIN_SYSTEM，装不上：上游的 Electron 已不再支持 macOS 13。"
             exit 1
           }
           codesign --verify --deep --verbose=2 "$app"
