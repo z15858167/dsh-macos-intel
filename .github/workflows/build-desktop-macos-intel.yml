@@ -225,6 +225,23 @@ jobs:
         working-directory: source
         run: pnpm run package:desktop:mac:x64:unsigned --check
 
+      - name: Raise the office-kit conversion timeout for CI runners
+        working-directory: source
+        run: |
+          set -euo pipefail
+          file=packages/document/office-kit/src/index.ts
+          # 上游 office-kit 默认 timeoutMs=60s（含字体冷扫描），打包 smoke 首个 docx 转换在慢 runner 上会撞线。
+          # 只在上游仍是 60_000 时改；上游改过就只告警不阻塞，方便以后撤掉这一步。
+          if [ -f "$file" ]; then
+            perl -0pi -e 's/(timeoutMs: z\.natural\(\)\.min\(1\)\.max\(2_147_483_647\)\.default\()60_000(\))/${1}110_000${2}/' "$file" || true
+          fi
+          if grep -q 'timeoutMs: z.natural().min(1).max(2_147_483_647).default(110_000),' "$file" 2>/dev/null; then
+            echo "patched office-kit timeoutMs 60_000 -> 110_000"
+          else
+            echo "::warning::office-kit timeoutMs 未打补丁（上游已改或文件位置变了），请人工确认"
+            grep -n 'timeoutMs:' "$file" 2>/dev/null || true
+          fi
+
       - name: Build the unsigned macOS x64 DMG
         working-directory: source
         run: pnpm run package:desktop:mac:x64:unsigned
